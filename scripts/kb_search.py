@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 lark-kb-search: 飞书知识库搜索
-用法: python kb_search.py --query "关键词" [--system 低延时|顶点|all] [--page-size 10]
+用法: python kb_search.py --query "关键词" [--system 低延时|顶点|all] [--page-size 10] [--expand]
 """
 
 import argparse
@@ -39,16 +39,69 @@ QUERY_EXPANSIONS = {
     "两融报错": ["融资报错", "融券报错", "两融错误", "融资融券异常"],
 }
 
+# 搜索缓存 (TTL 5分钟)
+_SEARCH_CACHE = {}
+_CACHE_TTL = 300
+
+
+def _get_cache_key(query, system, page_size):
+    return f"{query}|{system}|{page_size}"
+
+
+def _get_cached(key):
+    import time
+    if key in _SEARCH_CACHE:
+        timestamp, data = _SEARCH_CACHE[key]
+        if time.time() - timestamp < _CACHE_TTL:
+            return data
+        del _SEARCH_CACHE[key]
+    return None
+
+
+def _set_cache(key, data):
+    import time
+    _SEARCH_CACHE[key] = (time.time(), data)
+
+
+def _clear_expired_cache():
+    import time
+    keys_to_delete = []
+    for key, (timestamp, _) in _SEARCH_CACHE.items():
+        if time.time() - timestamp >= _CACHE_TTL:
+            keys_to_delete.append(key)
+    for key in keys_to_delete:
+        del _SEARCH_CACHE[key]
+
+
+def html_escape(text):
+    """安全转义 HTML 特殊字符"""
+    if not text:
+        return ""
+    return (text
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&#39;"))
+
 
 def run_command(cmd):
     """执行 shell 命令并返回输出"""
-    result = subprocess.run(
-        cmd,
-        shell=True,
-        capture_output=True,
-        text=True,
-        cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    )
+    # 支持 list 或 str，list 时使用 shell=False 防止注入
+    if isinstance(cmd, list):
+        result = subprocess.run(
+            cmd,
+            shell=False,
+            capture_output=True,
+            text=True,
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    else:
+        result = subprocess.run(
+            cmd,
+            shell=True,
+            capture_output=True,
+            text=True,
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     return result.stdout, result.stderr, result.returncode
 
 
@@ -68,12 +121,20 @@ def expand_query(query):
 
 def search_knowledge_base(query, system="all", page_size=10):
     """搜索知识库"""
+    # 检查缓存
+    _clear_expired_cache()
+    cache_key = _get_cache_key(query, system, page_size)
+    cached = _get_cached(cache_key)
+    if cached is not None:
+        print(f"[缓存命中] {query}")
+        return cached, None
+
     # 构建过滤条件
     if system != "all":
         query = f"{query} {system}"
 
-    # 调用 lark-cli 搜索
-    cmd = f'lark-cli docs +search --query "{query}" --page-size {page_size} --format json'
+    # 调用 lark-cli 搜索（需要 --as user 以用户身份搜索）
+    cmd = ["lark-cli", "docs", "+search", "--query", query, "--page-size", str(page_size), "--format", "json", "--as", "user"]
     stdout, stderr, code = run_command(cmd)
 
     if code != 0:
@@ -84,10 +145,12 @@ def search_knowledge_base(query, system="all", page_size=10):
         if data.get("ok"):
             results = data.get("data", {}).get("results", [])
             total = data.get("data", {}).get("total", 0)
-            return {
+            result_data = {
                 "total": total,
                 "results": results
-            }, None
+            }
+            _set_cache(cache_key, result_data)
+            return result_data, None
         else:
             return None, f"搜索失败: {data.get('error', {})}"
     except json.JSONDecodeError as e:
@@ -117,21 +180,35 @@ def search_with_expansion(query, system="all", page_size=10):
     }, None
 
 
+def deduplicate_results(results):
+    """根据 title 去重，避免重复文档"""
+    seen_titles = set()
+    unique_results = []
+    for item in results:
+        meta = item.get("result_meta", {})
+        title = meta.get("title", "")
+        if title and title not in seen_titles:
+            seen_titles.add(title)
+            unique_results.append(item)
+    return unique_results
+
+
 def format_results(results):
     """格式化搜索结果"""
     output = []
     for i, item in enumerate(results, 1):
         meta = item.get("result_meta", {})
-        title = meta.get("title", "无标题")
-        url = meta.get("url", "")
-        doc_type = meta.get("doc_types", "")
-        summary = item.get("summary_highlighted", "")
+        title = html_escape(meta.get("title", "") or "无标题")
+        url = meta.get("url", "") or ""
+        doc_type = meta.get("doc_types", "") or ""
+        summary = item.get("summary_highlighted", "") or ""
 
         # 清理高亮标签
         summary = re.sub(r'</?[^>]+>', '', summary)
+        summary = html_escape(summary)
 
         output.append(f"{i}. {title}")
-        output.append(f"   [类型] {doc_type}")
+        output.append(f"   [类型] {html_escape(doc_type)}")
         output.append(f"   [链接] {url}")
         if summary:
             output.append(f"   [摘要] {summary[:200]}...")
@@ -146,18 +223,24 @@ def main():
     parser.add_argument("--system", "-s", default="all", help="系统: 低延时|顶点|all")
     parser.add_argument("--page-size", "-n", type=int, default=10, help="每页数量")
     parser.add_argument("--format", "-f", choices=["text", "json"], default="text", help="输出格式")
-    parser.add_argument("--no-expand", action="store_true", help="禁用查询扩展")
+    parser.add_argument("--expand", "-e", action="store_true", default=True, help="启用近义词扩展")
 
     args = parser.parse_args()
 
     print(f"[搜索] {args.query}")
     print(f"[系统] {args.system}")
+
+    # 近义词扩展
+    if args.expand:
+        expanded_query = expand_query(args.query)
+        if expanded_query != [args.query]:
+            print(f"[扩展查询] {expanded_query}")
+    else:
+        expanded_query = [args.query]
+
     print()
 
-    if args.no-expand:
-        data, error = search_knowledge_base(args.query, args.system, args.page_size)
-    else:
-        data, error = search_with_expansion(args.query, args.system, args.page_size)
+    data, error = search_with_expansion(expanded_query[0], args.system, args.page_size)
 
     if error:
         print(f"[错误] {error}")
@@ -170,7 +253,11 @@ def main():
     results = data["results"]
     total = data["total"]
 
-    print(f"[找到 {total} 条结果，显示前 {len(results)} 条]\n")
+    # 去重
+    original_count = len(results)
+    results = deduplicate_results(results)
+
+    print(f"[找到 {total} 条结果，去重后 {len(results)} 条，显示前 {len(results)} 条]\n")
 
     if args.format == "json":
         print(json.dumps(data, ensure_ascii=False, indent=2))
